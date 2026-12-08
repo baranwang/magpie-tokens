@@ -1,6 +1,6 @@
 {
   "name": "magpie-tokens",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Report magpie gateway usage to tokens.ci",
   "type": "module",
   "main": "./index.mjs",

@@ -18,23 +18,43 @@ const ALIASES = { "claude-desktop": "claude", agy: "antigravity-cli" }
 const CHILD_ENV = "MAGPIE_TOKENS_CHILD"
 let scheduled = false
 
+// A CSV parser fed in chunks: each row goes to onRow as { column: value } and is dropped,
+// so memory stays flat however long the export is (a whole 7-day export in memory
+// got a 1 GB container's plugin host killed).
+function csvRows(onRow) {
+  let head = null, row = [], field = "", quoted = false, quoteSeen = false
+  const endRow = () => {
+    row.push(field)
+    if (!head) head = row
+    else if (row.length > 1 || row[0]) onRow(Object.fromEntries(head.map((h, i) => [h, row[i] ?? ""])))
+    row = []
+    field = ""
+  }
+  return {
+    push(text) {
+      for (const c of text) {
+        if (quoteSeen) { // a quote inside quotes: "" is a literal quote, anything else ends the quoting
+          quoteSeen = false
+          if (c === '"') { field += '"'; continue }
+          quoted = false
+        }
+        if (quoted) { if (c === '"') quoteSeen = true; else field += c }
+        else if (c === '"') quoted = true
+        else if (c === ",") { row.push(field); field = "" }
+        else if (c === "\n") endRow()
+        else if (c !== "\r") field += c
+      }
+    },
+    end() { if (field || row.length) endRow() },
+  }
+}
+
 function parseCsv(text) {
   const rows = []
-  let row = [], field = "", quoted = false
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i]
-    if (quoted) {
-      if (c === '"' && text[i + 1] === '"') { field += '"'; i++ }
-      else if (c === '"') quoted = false
-      else field += c
-    } else if (c === '"') quoted = true
-    else if (c === ",") { row.push(field); field = "" }
-    else if (c === "\n") { row.push(field); rows.push(row); row = []; field = "" }
-    else if (c !== "\r") field += c
-  }
-  if (field || row.length) { row.push(field); rows.push(row) }
-  const [head = [], ...body] = rows
-  return body.map((r) => Object.fromEntries(head.map((h, i) => [h, r[i] ?? ""])))
+  const p = csvRows((r) => rows.push(r))
+  p.push(text)
+  p.end()
+  return rows
 }
 
 // options.clients overrides the mapping; a null/"" value skips that agent.
@@ -53,20 +73,27 @@ const add = (a, b) => { for (const k in a) a[k] += b[k] }
 // YYYY-MM-DD of a time in options.timeZone, else in the offset magpie wrote it with (the machine's own).
 const dayOf = (time, tz) => (tz ? new Date(time).toLocaleDateString("sv", { timeZone: tz }) : time.slice(0, 10))
 
-function buildPayload(rows, options = {}, device = defaultDevice()) {
+function buildPayload(rows, options = {}, device) {
+  const a = aggregator(options)
+  for (const r of rows) a.add(r)
+  return a.finish(device)
+}
+
+// Totals rows as they come: add(row) per request, finish() for the payload.
+function aggregator(options = {}) {
   const days = new Map() // date → Map(key → client entry)
   const skipped = new Map()
-  for (const r of rows) {
-    if (r.rejected === "true") continue
+  const addRow = (r) => {
+    if (r.rejected === "true") return
     const out = int(r.output_tokens)
     const reasoning = Math.min(int(r.reasoning_tokens), out) // magpie counts reasoning inside output
     const tokens = {
       input: int(r.input_tokens), output: out - reasoning,
       cacheRead: int(r.cache_read_tokens), cacheWrite: int(r.cache_write_tokens), reasoning,
     }
-    if (sum(tokens) === 0) continue
+    if (sum(tokens) === 0) return
     const client = clientFor(r.agent, options)
-    if (!client) { skipped.set(r.agent, (skipped.get(r.agent) ?? 0) + sum(tokens)); continue }
+    if (!client) { skipped.set(r.agent, (skipped.get(r.agent) ?? 0) + sum(tokens)); return }
     const date = dayOf(r.time, options.timeZone)
     const modelId = r.served_model || r.model || r.requested_model || "unknown"
     const key = `${client}\0${r.provider}\0${modelId}`
@@ -76,7 +103,10 @@ function buildPayload(rows, options = {}, device = defaultDevice()) {
     e.cost += Number(r.cost_usd) || 0
     e.messages++
   }
+  return { add: addRow, finish: (device) => finishPayload(days, skipped, options, device) }
+}
 
+function finishPayload(days, skipped, options, device = defaultDevice()) {
   const contributions = [...days].sort(([a], [b]) => a.localeCompare(b)).map(([date, m]) => {
     const clients = [...m.values()]
     const tokenBreakdown = zero()
@@ -112,7 +142,7 @@ function buildPayload(rows, options = {}, device = defaultDevice()) {
   const payload = {
     meta: {
       generatedAt: new Date().toISOString(),
-      version: "magpie-tokens/0.2.0",
+      version: "magpie-tokens/0.2.1",
       dateRange: { start: contributions[0]?.date ?? today, end: contributions.at(-1)?.date ?? today },
     },
     device,
@@ -155,23 +185,31 @@ function magpieBin(options) {
   return found
 }
 
+// Streams `magpie usage --csv` through the aggregator, one row at a time.
 async function readUsage(options) {
   const days = Math.min(365, Math.max(1, int(options.days) || 7))
-  const proc = Bun.spawn([magpieBin(options), "usage", "--csv", "--days", String(days)], {
-    env: { ...process.env, [CHILD_ENV]: "1" }, stdout: "pipe", stderr: "pipe",
-  })
-  const [text, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
-  if (code !== 0) throw new Error(`magpie usage exited ${code}: ${err.trim().slice(0, 300)}`)
   // --days is a rolling window ending now: drop the oldest, partial date so it never under-reports.
   const tz = options.timeZone
   const first = dayOf(new Date(Date.now() - (days - 1) * 86_400_000).toISOString(), tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
-  return parseCsv(text).filter((r) => dayOf(r.time, tz) >= first)
+  const totals = aggregator(options)
+  const csv = csvRows((r) => { if (dayOf(r.time, tz) >= first) totals.add(r) })
+  const proc = Bun.spawn([magpieBin(options), "usage", "--csv", "--days", String(days)], {
+    env: { ...process.env, [CHILD_ENV]: "1" }, stdout: "pipe", stderr: "pipe",
+  })
+  const err = new Response(proc.stderr).text()
+  const decoder = new TextDecoder()
+  for await (const chunk of proc.stdout) csv.push(decoder.decode(chunk, { stream: true }))
+  csv.push(decoder.decode())
+  csv.end()
+  const code = await proc.exited
+  if (code !== 0) throw new Error(`magpie usage exited ${code}: ${(await err).trim().slice(0, 300)}`)
+  return totals.finish()
 }
 
 async function sync(options = {}) {
   const token = apiToken(options)
   if (!token) throw new Error("not signed in to tokens.ci: sign in on the tokens.ci provider in magpie (magpie plugin login tokens)")
-  const { payload, skipped } = buildPayload(await readUsage(options), options)
+  const { payload, skipped } = await readUsage(options)
   if (skipped.size) console.log(`tokens: not reported (no tokens.ci client): ${[...skipped].map(([a, n]) => `${a}=${n}`).join(", ")}`)
   if (!payload.contributions.length) return { payload, result: "nothing to submit" }
   if (options.dryRun) return { payload, result: "dry run" }
@@ -186,8 +224,8 @@ async function sync(options = {}) {
   return { payload, result: body }
 }
 
-// Syncs on a timer in the plugin host, which lives as long as magpie does (the gateway's
-// request hooks don't run for every agent request, so they can't drive this).
+// Syncs on a timer in the plugin host, which lives as long as magpie does, so it doesn't
+// depend on agent traffic and adds no work to any request.
 // The first run waits a minute, so the short-lived host of a `magpie …` command never syncs.
 export function schedule(options = {}) {
   if (scheduled || process.env[CHILD_ENV]) return
@@ -213,7 +251,7 @@ export function schedule(options = {}) {
   setTimeout(run, 60_000).unref()
 }
 
-export const _internal = { parseCsv, clientFor, buildPayload, sync }
+export const _internal = { csvRows, parseCsv, clientFor, buildPayload, sync }
 
 // `bun sync.mjs` previews the payload; `bun sync.mjs --submit` sends it.
 if (import.meta.main) {

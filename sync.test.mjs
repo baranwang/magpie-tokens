@@ -37,3 +37,15 @@ test("timeZone moves a UTC time onto the user's day", () => {
   expect(_internal.buildPayload(rows, {}, { id: "t" }).payload.contributions[0].date).toBe("2026-12-07")
   expect(_internal.buildPayload(rows, { timeZone: "Asia/Shanghai" }, { id: "t" }).payload.contributions[0].date).toBe("2026-12-08")
 })
+
+test("rows come out the same however the CSV is cut into chunks", () => {
+  const whole = _internal.parseCsv(csv)
+  for (let cut = 0; cut <= csv.length; cut++) {
+    const rows = []
+    const p = _internal.csvRows((r) => rows.push(r))
+    p.push(csv.slice(0, cut))
+    p.push(csv.slice(cut))
+    p.end()
+    expect(rows).toEqual(whole)
+  }
+})

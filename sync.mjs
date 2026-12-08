@@ -1,7 +1,7 @@
-// Every intervalMinutes: read `magpie usage --csv`, total it per day × client × model,
-// and POST it to tokens.ci. index.mjs starts it with schedule().
+// Every intervalMinutes: read the daily per-agent, per-model totals from magpie's gateway
+// usage API, and POST them to tokens.ci. index.mjs starts it with schedule().
 import { createHash } from "node:crypto"
-import { existsSync, readFileSync } from "node:fs"
+import { readFileSync } from "node:fs"
 import { homedir, hostname } from "node:os"
 import { join } from "node:path"
 
@@ -15,47 +15,7 @@ const TOKENS_CLIENTS = new Set(("opencode claude codex copilot gemini cursor amp
 // magpie agent id → tokens client id, where the names differ.
 const ALIASES = { "claude-desktop": "claude", agy: "antigravity-cli" }
 
-const CHILD_ENV = "MAGPIE_TOKENS_CHILD"
 let scheduled = false
-
-// A CSV parser fed in chunks: each row goes to onRow as { column: value } and is dropped,
-// so memory stays flat however long the export is (a whole 7-day export in memory
-// got a 1 GB container's plugin host killed).
-function csvRows(onRow) {
-  let head = null, row = [], field = "", quoted = false, quoteSeen = false
-  const endRow = () => {
-    row.push(field)
-    if (!head) head = row
-    else if (row.length > 1 || row[0]) onRow(Object.fromEntries(head.map((h, i) => [h, row[i] ?? ""])))
-    row = []
-    field = ""
-  }
-  return {
-    push(text) {
-      for (const c of text) {
-        if (quoteSeen) { // a quote inside quotes: "" is a literal quote, anything else ends the quoting
-          quoteSeen = false
-          if (c === '"') { field += '"'; continue }
-          quoted = false
-        }
-        if (quoted) { if (c === '"') quoteSeen = true; else field += c }
-        else if (c === '"') quoted = true
-        else if (c === ",") { row.push(field); field = "" }
-        else if (c === "\n") endRow()
-        else if (c !== "\r") field += c
-      }
-    },
-    end() { if (field || row.length) endRow() },
-  }
-}
-
-function parseCsv(text) {
-  const rows = []
-  const p = csvRows((r) => rows.push(r))
-  p.push(text)
-  p.end()
-  return rows
-}
 
 // options.clients overrides the mapping; a null/"" value skips that agent.
 function clientFor(agent, options = {}) {
@@ -70,43 +30,43 @@ const int = (v) => Math.max(0, Math.trunc(Number(v) || 0))
 const zero = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 })
 const sum = (t) => t.input + t.output + t.cacheRead + t.cacheWrite + t.reasoning
 const add = (a, b) => { for (const k in a) a[k] += b[k] }
-// YYYY-MM-DD of a time in options.timeZone, else in the offset magpie wrote it with (the machine's own).
-const dayOf = (time, tz) => (tz ? new Date(time).toLocaleDateString("sv", { timeZone: tz }) : time.slice(0, 10))
 
-function buildPayload(rows, options = {}, device) {
-  const a = aggregator(options)
-  for (const r of rows) a.add(r)
-  return a.finish(device)
+// One of the API's totals (a by.agent or by.model entry) as tokens.ci's breakdown.
+// magpie counts reasoning inside output, tokens.ci beside it.
+function tokensOf(t) {
+  const out = int(t.output)
+  const reasoning = Math.min(int(t.reasoning), out)
+  return { input: int(t.input), output: out - reasoning, cacheRead: int(t.cache_read), cacheWrite: int(t.cache_write), reasoning }
 }
 
-// Totals rows as they come: add(row) per request, finish() for the payload.
+// shortcut: "claude/claude-opus-5-5" (a model served through another magpie) counts as
+// "claude-opus-5-5"; a vendor's own slashed id loses its owner too. Upgrade if one collides.
+const modelOf = (id) => String(id || "unknown").split("/").pop() || "unknown"
+
+// Totals per day × client × model: add() one agent's model on one day, finish() for the payload.
 function aggregator(options = {}) {
   const days = new Map() // date → Map(key → client entry)
   const skipped = new Map()
-  const addRow = (r) => {
-    if (r.rejected === "true") return
-    const out = int(r.output_tokens)
-    const reasoning = Math.min(int(r.reasoning_tokens), out) // magpie counts reasoning inside output
-    const tokens = {
-      input: int(r.input_tokens), output: out - reasoning,
-      cacheRead: int(r.cache_read_tokens), cacheWrite: int(r.cache_write_tokens), reasoning,
-    }
-    if (sum(tokens) === 0) return
-    const client = clientFor(r.agent, options)
-    if (!client) { skipped.set(r.agent, (skipped.get(r.agent) ?? 0) + sum(tokens)); return }
-    const date = dayOf(r.time, options.timeZone)
-    const modelId = r.served_model || r.model || r.requested_model || "unknown"
-    const key = `${client}\0${r.provider}\0${modelId}`
-    const day = days.get(date) ?? days.set(date, new Map()).get(date)
-    const e = day.get(key) ?? day.set(key, { client, modelId, providerId: r.provider || undefined, tokens: zero(), cost: 0, messages: 0 }).get(key)
-    add(e.tokens, tokens)
-    e.cost += Number(r.cost_usd) || 0
-    e.messages++
+  return {
+    skip(agent, t) { skipped.set(agent, (skipped.get(agent) ?? 0) + sum(tokensOf(t))) },
+    add(date, agent, m) {
+      const tokens = tokensOf(m)
+      if (sum(tokens) === 0) return
+      const client = clientFor(agent, options)
+      if (!client) return this.skip(agent, m)
+      const modelId = modelOf(m.id)
+      const day = days.get(date) ?? days.set(date, new Map()).get(date)
+      const key = `${client}\0${modelId}`
+      const e = day.get(key) ?? day.set(key, { client, modelId, tokens: zero(), cost: 0, messages: 0 }).get(key)
+      add(e.tokens, tokens)
+      e.cost += Number(m.cost) || 0
+      e.messages += Math.max(0, int(m.calls) - int(m.errors))
+    },
+    finish: (device) => finishPayload(days, skipped, device),
   }
-  return { add: addRow, finish: (device) => finishPayload(days, skipped, options, device) }
 }
 
-function finishPayload(days, skipped, options, device = defaultDevice()) {
+function finishPayload(days, skipped, device = defaultDevice()) {
   const contributions = [...days].sort(([a], [b]) => a.localeCompare(b)).map(([date, m]) => {
     const clients = [...m.values()]
     const tokenBreakdown = zero()
@@ -138,11 +98,11 @@ function finishPayload(days, skipped, options, device = defaultDevice()) {
       range: { start: ds[0].date, end: ds.at(-1).date },
     }
   })
-  const today = dayOf(new Date().toISOString(), options.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const today = lastDays(1)[0]
   const payload = {
     meta: {
       generatedAt: new Date().toISOString(),
-      version: "magpie-tokens/0.2.1",
+      version: "magpie-tokens/0.3.0",
       dateRange: { start: contributions[0]?.date ?? today, end: contributions.at(-1)?.date ?? today },
     },
     device,
@@ -178,31 +138,50 @@ function apiToken(options) {
   } catch { return null }
 }
 
-function magpieBin(options) {
-  const found = [options.magpieBin, Bun.which("magpie"), join(homedir(), ".local/bin/magpie"),
-    "/opt/homebrew/bin/magpie", "/usr/local/bin/magpie"].find((p) => p && existsSync(p))
-  if (!found) throw new Error("magpie CLI not found; set the magpieBin option")
-  return found
+// The gateway on this machine. The usage API answers a request from this machine with no key.
+function gatewayUrl(options) {
+  if (options.gatewayUrl) return String(options.gatewayUrl).replace(/\/+$/, "")
+  const addr = process.env.MAGPIE_ADDR || "127.0.0.1:3425"
+  const port = addr.split(":").pop()
+  const host = addr.slice(0, -port.length - 1)
+  const local = !host || host === "0.0.0.0" || host === "::" || host === "[::]" ? "127.0.0.1" : host
+  return `http://${local}:${port}`
 }
 
-// Streams `magpie usage --csv` through the aggregator, one row at a time.
+// The last n dates, today first, in this machine's zone: the zone the API's ?day= is cut in.
+function lastDays(n) {
+  const now = new Date()
+  return Array.from({ length: n }, (_, i) =>
+    new Date(now.getFullYear(), now.getMonth(), now.getDate() - i).toLocaleDateString("sv"))
+}
+
+// One page of GET /v1/magpie/usage/requests, for its totals: one row is enough.
+async function usagePage(base, params) {
+  const url = `${base}/v1/magpie/usage/requests?${new URLSearchParams({ ...params, limit: "1" })}`
+  for (let tries = 1; ; tries++) {
+    const res = await fetch(url, { signal: AbortSignal.timeout(60_000) })
+    // 503: other usage reads are ahead of this one; magpie asks to try again
+    if (res.status === 503 && tries < 5) { await Bun.sleep(tries * 1000); continue }
+    if (!res.ok) throw new Error(`magpie's usage API answered ${res.status}: ${(await res.text()).slice(0, 200)}`)
+    return res.json()
+  }
+}
+
+// For each day: the day's agents (by.agent), then each reported agent's models (by.model under ?agent=).
 async function readUsage(options) {
-  const days = Math.min(365, Math.max(1, int(options.days) || 7))
-  // --days is a rolling window ending now: drop the oldest, partial date so it never under-reports.
-  const tz = options.timeZone
-  const first = dayOf(new Date(Date.now() - (days - 1) * 86_400_000).toISOString(), tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+  const n = Math.min(365, Math.max(1, int(options.days) || 7))
+  const period = n <= 7 ? "7d" : n <= 30 ? "30d" : "all" // 7d covers today and the six days before
+  const base = gatewayUrl(options)
   const totals = aggregator(options)
-  const csv = csvRows((r) => { if (dayOf(r.time, tz) >= first) totals.add(r) })
-  const proc = Bun.spawn([magpieBin(options), "usage", "--csv", "--days", String(days)], {
-    env: { ...process.env, [CHILD_ENV]: "1" }, stdout: "pipe", stderr: "pipe",
-  })
-  const err = new Response(proc.stderr).text()
-  const decoder = new TextDecoder()
-  for await (const chunk of proc.stdout) csv.push(decoder.decode(chunk, { stream: true }))
-  csv.push(decoder.decode())
-  csv.end()
-  const code = await proc.exited
-  if (code !== 0) throw new Error(`magpie usage exited ${code}: ${(await err).trim().slice(0, 300)}`)
+  for (const day of lastDays(n)) {
+    const all = await usagePage(base, { period, day })
+    for (const a of all.by?.agent ?? []) {
+      if (!int(a.calls)) continue
+      if (!clientFor(a.id, options)) { totals.skip(a.id, a); continue }
+      const one = await usagePage(base, { period, day, agent: a.id })
+      for (const m of one.by?.model ?? []) totals.add(day, a.id, m)
+    }
+  }
   return totals.finish()
 }
 
@@ -228,7 +207,7 @@ async function sync(options = {}) {
 // depend on agent traffic and adds no work to any request.
 // The first run waits a minute, so the short-lived host of a `magpie …` command never syncs.
 export function schedule(options = {}) {
-  if (scheduled || process.env[CHILD_ENV]) return
+  if (scheduled) return
   scheduled = true
   const every = Math.max(1, Number(options.intervalMinutes) || 15) * 60_000
   let lastError = ""
@@ -251,7 +230,7 @@ export function schedule(options = {}) {
   setTimeout(run, 60_000).unref()
 }
 
-export const _internal = { csvRows, parseCsv, clientFor, buildPayload, sync }
+export const _internal = { clientFor, aggregator, gatewayUrl, lastDays, readUsage, sync }
 
 // `bun sync.mjs` previews the payload; `bun sync.mjs --submit` sends it.
 if (import.meta.main) {

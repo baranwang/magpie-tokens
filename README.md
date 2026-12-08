@@ -22,7 +22,7 @@ It's an async gateway hook. After agent requests, at most once every `intervalMi
 3. POSTs the result to `https://tokens.ci/api/submit`, the same endpoint and payload as `tokens submit`.
 
 Only totals are sent: token counts, cost, model and client names, and dates. Prompts and replies are never sent.
-Usage is reported under its own device, `magpie (<hostname>)`, so it never overwrites what `tokens submit` sends.
+Usage is reported under its own device, `magpie (<MAGPIE_NAME or hostname>)`, so it never overwrites what `tokens submit` sends. In Docker, set `MAGPIE_NAME`: the hostname there is the container id, which changes each time the container is recreated.
 
 To preview what would be sent: `bun hooks.mjs`. To send it now: `bun hooks.mjs --submit`.
 
@@ -37,6 +37,7 @@ To preview what would be sent: `bun hooks.mjs`. To send it now: `bun hooks.mjs -
 | `token` | the sign-in | A tokens.ci API token, used instead of the sign-in |
 | `clients` | — | Which tokens.ci client a magpie agent counts as, e.g. `{"claude-desktop": null}` to skip it, `{"t3code": "opencode"}` to report it |
 | `fallbackClient` | — | The tokens.ci client for agents with no match. If unset, those agents are skipped |
+| `timeZone` | the machine's | IANA zone that decides which day a request counts on, e.g. `"Asia/Shanghai"` on a UTC server, to match your other devices |
 | `apiUrl` | `https://tokens.ci` | For a self-hosted tokens |
 | `magpieBin` | found on PATH | Path to the `magpie` CLI |
 | `dryRun` | `false` | Build the payload but don't send it |

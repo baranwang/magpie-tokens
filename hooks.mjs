@@ -18,6 +18,7 @@ const ALIASES = { "claude-desktop": "claude", agy: "antigravity-cli" }
 const CHILD_ENV = "MAGPIE_TOKENS_CHILD"
 let lastRun = 0
 let running = null
+let warned = false
 
 function parseCsv(text) {
   const rows = []
@@ -51,6 +52,8 @@ const int = (v) => Math.max(0, Math.trunc(Number(v) || 0))
 const zero = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 })
 const sum = (t) => t.input + t.output + t.cacheRead + t.cacheWrite + t.reasoning
 const add = (a, b) => { for (const k in a) a[k] += b[k] }
+// YYYY-MM-DD of a time in options.timeZone, else in the offset magpie wrote it with (the machine's own).
+const dayOf = (time, tz) => (tz ? new Date(time).toLocaleDateString("sv", { timeZone: tz }) : time.slice(0, 10))
 
 function buildPayload(rows, options = {}, device = defaultDevice()) {
   const days = new Map() // date → Map(key → client entry)
@@ -66,7 +69,7 @@ function buildPayload(rows, options = {}, device = defaultDevice()) {
     if (sum(tokens) === 0) continue
     const client = clientFor(r.agent, options)
     if (!client) { skipped.set(r.agent, (skipped.get(r.agent) ?? 0) + sum(tokens)); continue }
-    const date = r.time.slice(0, 10) // local date: magpie writes local time with its offset
+    const date = dayOf(r.time, options.timeZone)
     const modelId = r.served_model || r.model || r.requested_model || "unknown"
     const key = `${client}\0${r.provider}\0${modelId}`
     const day = days.get(date) ?? days.set(date, new Map()).get(date)
@@ -107,11 +110,11 @@ function buildPayload(rows, options = {}, device = defaultDevice()) {
       range: { start: ds[0].date, end: ds.at(-1).date },
     }
   })
-  const today = new Date().toLocaleDateString("sv") // YYYY-MM-DD in local time
+  const today = dayOf(new Date().toISOString(), options.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
   const payload = {
     meta: {
       generatedAt: new Date().toISOString(),
-      version: "magpie-tokens/0.1.0",
+      version: "magpie-tokens/0.1.1",
       dateRange: { start: contributions[0]?.date ?? today, end: contributions.at(-1)?.date ?? today },
     },
     device,
@@ -130,8 +133,9 @@ function buildPayload(rows, options = {}, device = defaultDevice()) {
 }
 
 // Its own device, so it never overwrites what `tokens submit` sends from this machine.
+// MAGPIE_NAME first: in Docker the hostname is the container id, which changes on every recreate.
 function defaultDevice() {
-  const h = hostname()
+  const h = process.env.MAGPIE_NAME || hostname()
   return { id: "magpie-" + createHash("sha256").update(h).digest("hex").slice(0, 16), name: `magpie (${h})`.slice(0, 120) }
 }
 
@@ -161,8 +165,9 @@ async function readUsage(options) {
   const [text, err, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited])
   if (code !== 0) throw new Error(`magpie usage exited ${code}: ${err.trim().slice(0, 300)}`)
   // --days is a rolling window ending now: drop the oldest, partial date so it never under-reports.
-  const first = new Date(Date.now() - (days - 1) * 86_400_000).toLocaleDateString("sv")
-  return parseCsv(text).filter((r) => r.time.slice(0, 10) >= first)
+  const tz = options.timeZone
+  const first = dayOf(new Date(Date.now() - (days - 1) * 86_400_000).toISOString(), tz ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+  return parseCsv(text).filter((r) => dayOf(r.time, tz) >= first)
 }
 
 async function sync(options = {}) {
@@ -191,6 +196,12 @@ export async function onResponse(reply, ctx) {
   const options = ctx?.options ?? {}
   const every = Math.max(1, Number(options.intervalMinutes) || 15) * 60_000
   if (running || Date.now() - lastRun < every) return
+  // Not signed in yet: say so once, and don't start the wait, so the first request after sign-in syncs.
+  if (!apiToken(options)) {
+    if (!warned) console.log("tokens: not signed in to tokens.ci: sign in on the tokens.ci provider in magpie (magpie plugin login tokens)")
+    warned = true
+    return
+  }
   lastRun = Date.now()
   // Not awaited: the reply never waits on tokens.ci.
   running = sync(options)

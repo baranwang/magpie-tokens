@@ -31,3 +31,9 @@ test("clients option overrides and skips", () => {
   expect(_internal.clientFor("other", { fallbackClient: "opencode" })).toBe("opencode")
   expect(_internal.clientFor("other", { clients: { other: "not-a-client" } })).toBe(null)
 })
+
+test("timeZone moves a UTC time onto the user's day", () => {
+  const rows = [{ time: "2026-12-07T20:00:00+00:00", agent: "pi", provider: "p", served_model: "m", input_tokens: "10", output_tokens: "0", reasoning_tokens: "0", cache_read_tokens: "0", cache_write_tokens: "0", cost_usd: "0" }]
+  expect(_internal.buildPayload(rows, {}, { id: "t" }).payload.contributions[0].date).toBe("2026-12-07")
+  expect(_internal.buildPayload(rows, { timeZone: "Asia/Shanghai" }, { id: "t" }).payload.contributions[0].date).toBe("2026-12-08")
+})

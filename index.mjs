@@ -1,7 +1,8 @@
 // Sign-in to tokens.ci from inside magpie (no tokens CLI needed), via the same
 // device-code flow as `tokens login`. The token lands in magpie's plugin-auth.json
-// under "tokens"; hooks.mjs reads it from there to submit usage.
+// under "tokens"; sync.mjs reads it from there and submits usage on a timer.
 import { hostname } from "node:os"
+import { schedule } from "./sync.mjs"
 
 const PROVIDER = "tokens"
 const API = process.env.TOKENS_API_URL ?? "https://tokens.ci"
@@ -15,7 +16,13 @@ async function post(path, body, signal) {
   return data
 }
 
-export const TokensPlugin = async () => ({
+// options: this plugin's entry in plugins.json; a change to them restarts the host, and so the timer.
+export const TokensPlugin = async (_input, options) => {
+  schedule(options ?? {})
+  return hooks
+}
+
+const hooks = {
   // A provider with no models: it exists only to hold the tokens.ci sign-in.
   config: async (cfg) => {
     cfg.provider ??= {}
@@ -52,4 +59,4 @@ export const TokensPlugin = async () => ({
     }],
     async loader() { return {} },
   },
-})
+}

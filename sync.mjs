@@ -1,5 +1,5 @@
-// magpie gateway hook: after agent requests (at most once per interval), read
-// `magpie usage --csv`, total it per day × client × model, and POST it to tokens.ci.
+// Every intervalMinutes: read `magpie usage --csv`, total it per day × client × model,
+// and POST it to tokens.ci. index.mjs starts it with schedule().
 import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir, hostname } from "node:os"
@@ -16,9 +16,7 @@ const TOKENS_CLIENTS = new Set(("opencode claude codex copilot gemini cursor amp
 const ALIASES = { "claude-desktop": "claude", agy: "antigravity-cli" }
 
 const CHILD_ENV = "MAGPIE_TOKENS_CHILD"
-let lastRun = 0
-let running = null
-let warned = false
+let scheduled = false
 
 function parseCsv(text) {
   const rows = []
@@ -114,7 +112,7 @@ function buildPayload(rows, options = {}, device = defaultDevice()) {
   const payload = {
     meta: {
       generatedAt: new Date().toISOString(),
-      version: "magpie-tokens/0.1.1",
+      version: "magpie-tokens/0.2.0",
       dateRange: { start: contributions[0]?.date ?? today, end: contributions.at(-1)?.date ?? today },
     },
     device,
@@ -188,31 +186,36 @@ async function sync(options = {}) {
   return { payload, result: body }
 }
 
-// The host requires onRequest; returning undefined leaves the request as it is.
-export async function onRequest() {}
-
-export async function onResponse(reply, ctx) {
-  if (process.env[CHILD_ENV]) return
-  const options = ctx?.options ?? {}
+// Syncs on a timer in the plugin host, which lives as long as magpie does (the gateway's
+// request hooks don't run for every agent request, so they can't drive this).
+// The first run waits a minute, so the short-lived host of a `magpie …` command never syncs.
+export function schedule(options = {}) {
+  if (scheduled || process.env[CHILD_ENV]) return
+  scheduled = true
   const every = Math.max(1, Number(options.intervalMinutes) || 15) * 60_000
-  if (running || Date.now() - lastRun < every) return
-  // Not signed in yet: say so once, and don't start the wait, so the first request after sign-in syncs.
-  if (!apiToken(options)) {
-    if (!warned) console.log("tokens: not signed in to tokens.ci: sign in on the tokens.ci provider in magpie (magpie plugin login tokens)")
-    warned = true
-    return
+  let lastError = ""
+  const run = async () => {
+    // Not signed in yet: look again in a minute, so a new sign-in syncs soon after.
+    if (!apiToken(options)) {
+      if (!lastError) console.log((lastError = "tokens: not signed in to tokens.ci: sign in on the tokens.ci provider in magpie (magpie plugin login tokens)"))
+      return setTimeout(run, 60_000).unref()
+    }
+    try {
+      const { payload, result } = await sync(options)
+      console.log(`tokens: ${payload.summary.totalTokens} tokens over ${payload.contributions.length} days → ${typeof result === "string" ? result : `ok ${result.username ?? ""}`}`)
+      lastError = ""
+    } catch (e) {
+      // the same failure every 15 minutes is said once
+      if (`tokens: ${e.message}` !== lastError) console.log((lastError = `tokens: ${e.message}`))
+    }
+    setTimeout(run, every).unref()
   }
-  lastRun = Date.now()
-  // Not awaited: the reply never waits on tokens.ci.
-  running = sync(options)
-    .then(({ payload, result }) => console.log(`tokens: ${payload.summary.totalTokens} tokens over ${payload.contributions.length} days → ${typeof result === "string" ? result : `ok ${result.username ?? ""}`}`))
-    .catch((e) => console.log(`tokens: ${e.message}`))
-    .finally(() => { running = null })
+  setTimeout(run, 60_000).unref()
 }
 
 export const _internal = { parseCsv, clientFor, buildPayload, sync }
 
-// `bun hooks.mjs` previews the payload; `bun hooks.mjs --submit` sends it.
+// `bun sync.mjs` previews the payload; `bun sync.mjs --submit` sends it.
 if (import.meta.main) {
   const { payload, result } = await sync({ dryRun: !process.argv.includes("--submit"), days: Number(process.argv.find((a) => /^\d+$/.test(a))) || 7 })
   console.log(JSON.stringify({ result, summary: payload.summary, days: payload.contributions.map((d) => [d.date, d.totals.tokens, +d.totals.cost.toFixed(2)]) }, null, 2))

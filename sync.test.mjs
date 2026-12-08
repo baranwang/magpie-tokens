@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test"
-import { _internal } from "./hooks.mjs"
+import { _internal } from "./sync.mjs"
 
 const csv = `time,agent,requested_model,provider,model,served_model,input_tokens,output_tokens,cache_write_tokens,cache_read_tokens,reasoning_tokens,cost_usd,rejected,error_message
 2026-12-08T14:27:23+08:00,claude-desktop,group/x,claude,claude-opus-5-5,claude-opus-5-5,2,585,1981,130452,287,0.05,false,

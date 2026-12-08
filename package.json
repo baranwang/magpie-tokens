@@ -1,12 +1,12 @@
 {
   "name": "magpie-tokens",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Report magpie gateway usage to tokens.ci",
   "type": "module",
   "main": "./index.mjs",
   "files": [
     "index.mjs",
-    "hooks.mjs",
+    "sync.mjs",
     "README.md",
     "LICENSE"
   ],
@@ -23,7 +23,6 @@
   "magpie": {
     "name": "Tokens",
     "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgcm9sZT0iaW1nIiBhcmlhLWxhYmVsPSJUb2tlbnMiPjxyZWN0IHdpZHRoPSI2NCIgaGVpZ2h0PSI2NCIgcng9IjE0IiBmaWxsPSIjMkY2RkRCIiAvPjxnIHN0cm9rZT0iI0ZGRkZGRiIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWNhcD0icm91bmQiIGZpbGw9Im5vbmUiPjxwYXRoIGQ9Ik0xNCAxNWgzNiIgLz48cGF0aCBkPSJNMzIgMTV2MzQiIC8+PHBhdGggZD0iTTIyIDI3aDIwIiBvcGFjaXR5PSIwLjc1IiAvPjxwYXRoIGQ9Ik0yNC41IDM3aDE1IiBvcGFjaXR5PSIwLjUiIC8+PHBhdGggZD0iTTI3IDQ3aDEwIiBvcGFjaXR5PSIwLjMiIC8+PC9nPjwvc3ZnPg==",
-    "hooks": "./hooks.mjs",
     "summary": {
       "en": "Report magpie usage to the tokens.ci leaderboard.",
       "zh": "把 magpie 的用量上报到 tokens.ci 排行榜。"

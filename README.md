@@ -15,7 +15,7 @@ Signing in uses the same device-code flow as `tokens login`. magpie opens tokens
 
 ## How it works
 
-It's an async gateway hook. After agent requests, at most once every `intervalMinutes`, it:
+It runs on a timer in magpie's plugin host, which lives as long as magpie does: on your computer or on a server, in Docker too. A minute after magpie starts, and then every `intervalMinutes`, it:
 
 1. runs `magpie usage --csv --days <days>`, which reads the usage history magpie keeps on this machine,
 2. adds up tokens and cost per day × client × model. It only sends whole days, and takes reasoning tokens out of the output count so they aren't counted twice,
@@ -24,7 +24,7 @@ It's an async gateway hook. After agent requests, at most once every `intervalMi
 Only totals are sent: token counts, cost, model and client names, and dates. Prompts and replies are never sent.
 Usage is reported under its own device, `magpie (<MAGPIE_NAME or hostname>)`, so it never overwrites what `tokens submit` sends. In Docker, set `MAGPIE_NAME`: the hostname there is the container id, which changes each time the container is recreated.
 
-To preview what would be sent: `bun hooks.mjs`. To send it now: `bun hooks.mjs --submit`.
+To preview what would be sent: `bun sync.mjs`. To send it now: `bun sync.mjs --submit`.
 
 ## Options
 
@@ -33,7 +33,7 @@ To preview what would be sent: `bun hooks.mjs`. To send it now: `bun hooks.mjs -
 | Option | Default | Meaning |
 |---|---|---|
 | `days` | `7` | How many recent days each sync sends again |
-| `intervalMinutes` | `15` | Minimum time between syncs |
+| `intervalMinutes` | `15` | Time between syncs |
 | `token` | the sign-in | A tokens.ci API token, used instead of the sign-in |
 | `clients` | — | Which tokens.ci client a magpie agent counts as, e.g. `{"claude-desktop": null}` to skip it, `{"t3code": "opencode"}` to report it |
 | `fallbackClient` | — | The tokens.ci client for agents with no match. If unset, those agents are skipped |
